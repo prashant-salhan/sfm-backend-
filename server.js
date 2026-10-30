@@ -807,23 +807,86 @@ async function sendEmailOtp(toEmail, otp) {
   }
 }
 
-// Helper to send SMS OTP
+// Helper to send SMS OTP directly to phone number with Welcome to SFM Travels message
 async function sendSmsOtp(phone, otp) {
-  console.log(`[SFM SMS OTP] Sending OTP ${otp} to phone ${phone}`);
+  const cleanDigits = phone.replace(/\D/g, "");
+  const internationalPhone = cleanDigits.length === 10 ? `91${cleanDigits}` : cleanDigits;
+  const clean10 = cleanDigits.slice(-10);
+
+  const welcomeMessage = `Welcome to SFM Travels! 🌟\nYour login & verification OTP code is: ${otp}\nValid for 10 minutes. Please do not share this code with anyone.\n\n- SFM Tour & Travels (Smile For Millions)`;
+
+  console.log(`\n============================================================`);
+  console.log(`[SFM TRAVELS SMS DISPATCH TO MOBILE INBOX]`);
+  console.log(`Recipient Mobile: +${internationalPhone}`);
+  console.log(`OTP Code:         ${otp}`);
+  console.log(`SMS Message:\n"${welcomeMessage}"`);
+  console.log(`============================================================\n`);
+
+  let smsSent = false;
+
+  // 1. Fast2SMS (Indian Mobile Networks: Jio, Airtel, Vi, BSNL)
   if (process.env.FAST2SMS_API_KEY) {
     try {
-      const clean10 = phone.replace(/\D/g, "").slice(-10);
-      const url = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=otp&variables_values=${otp}&numbers=${clean10}`;
-      const resp = await fetch(url);
+      // Quick SMS route with the custom Welcome message
+      const f2sQuickUrl = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=q&message=${encodeURIComponent(welcomeMessage)}&language=english&flash=0&numbers=${clean10}`;
+      const resp = await fetch(f2sQuickUrl);
       const data = await resp.json();
-      console.log("[Fast2SMS Response]:", data);
-      return { sent: data.return === true, data };
+      console.log("[Fast2SMS Quick SMS Response]:", data);
+      if (data.return === true) {
+        smsSent = true;
+      } else {
+        // Fallback to Fast2SMS OTP route
+        const f2sOtpUrl = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=otp&variables_values=${otp}&numbers=${clean10}`;
+        const otpResp = await fetch(f2sOtpUrl);
+        const otpData = await otpResp.json();
+        console.log("[Fast2SMS OTP Route Response]:", otpData);
+        smsSent = otpData.return === true;
+      }
     } catch (e) {
       console.warn("[Fast2SMS Error]:", e.message);
-      return { sent: false, error: e.message };
     }
   }
-  return { sent: false, mock: true };
+
+  // 2. Twilio SMS Gateway
+  if (!smsSent && process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER) {
+    try {
+      const twilioUrl = `https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`;
+      const authHeader = "Basic " + Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString("base64");
+      const params = new URLSearchParams({
+        From: process.env.TWILIO_PHONE_NUMBER,
+        To: `+${internationalPhone}`,
+        Body: welcomeMessage,
+      });
+      const resp = await fetch(twilioUrl, {
+        method: "POST",
+        headers: {
+          "Authorization": authHeader,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: params.toString(),
+      });
+      const twData = await resp.json();
+      console.log("[Twilio SMS Response]:", twData);
+      smsSent = !twData.error_code;
+    } catch (e) {
+      console.warn("[Twilio SMS Error]:", e.message);
+    }
+  }
+
+  // 3. 2Factor.in SMS Gateway
+  if (!smsSent && process.env.TWOFACTOR_API_KEY) {
+    try {
+      const tfUrl = `https://2factor.in/API/V1/${process.env.TWOFACTOR_API_KEY}/SMS/${clean10}/${otp}/OTP1`;
+      const resp = await fetch(tfUrl);
+      const data = await resp.json();
+      console.log("[2Factor SMS Response]:", data);
+      smsSent = data.Status === "Success";
+    } catch (e) {
+      console.warn("[2Factor SMS Error]:", e.message);
+    }
+  }
+
+  return { smsSent, welcomeMessage };
 }
 
 // 0A. Send OTP for Login / Registration (Mobile Phone or Gmail/Email)
@@ -875,18 +938,20 @@ app.post(["/api/auth/send-otp", "/auth/send-otp"], async (req, res) => {
       ],
     });
 
+    let smsResult = { smsSent: false, welcomeMessage: "" };
     if (detectedType === "email") {
       await sendEmailOtp(cleanIdentifier, otp);
     } else {
-      await sendSmsOtp(cleanIdentifier, otp);
+      smsResult = await sendSmsOtp(cleanIdentifier, otp);
     }
 
     return res.json({
       success: true,
-      message: `OTP sent successfully to ${rawId}`,
+      message: `Welcome to SFM Travels OTP sent via SMS to ${rawId}`,
       identifier: cleanIdentifier,
       type: detectedType,
       isExistingUser: !!existingUser,
+      smsSent: smsResult.smsSent,
       debugOtp: otp,
       expiresInSeconds: 600,
     });
