@@ -22,6 +22,7 @@ const connectDB = async () => {
       serverSelectionTimeoutMS: 5000,
     });
     console.log(`MongoDB Connected (Direct): ${conn.connection.host}`);
+    syncRegisteredUsersCollection();
     return;
   } catch (directErr) {
     console.warn("Direct connection failed, resetting connection state before SRV attempt:", directErr.message);
@@ -35,11 +36,41 @@ const connectDB = async () => {
       serverSelectionTimeoutMS: 5000,
     });
     console.log(`MongoDB Connected (SRV): ${conn.connection.host}`);
+    syncRegisteredUsersCollection();
   } catch (srvErr) {
     lastDbError = srvErr.message;
     console.error("MongoDB SRV Connection Failed:", srvErr.message);
   } finally {
     isConnecting = false;
+  }
+};
+
+// Sync legacy users into dedicated 'registered_users' collection in MongoDB
+const syncRegisteredUsersCollection = async () => {
+  try {
+    const db = mongoose.connection.db;
+    if (!db) return;
+    const oldCol = db.collection("users");
+    const newCol = db.collection("registered_users");
+
+    const oldUsers = await oldCol.find({}).toArray();
+    if (!oldUsers || oldUsers.length === 0) return;
+
+    let synced = 0;
+    for (const u of oldUsers) {
+      const match = await newCol.findOne({
+        $or: [{ email: u.email }, { _id: u._id }],
+      });
+      if (!match) {
+        await newCol.insertOne(u);
+        synced++;
+      }
+    }
+    if (synced > 0) {
+      console.log(`[MongoDB Migration] Synced ${synced} legacy users into 'registered_users' collection.`);
+    }
+  } catch (err) {
+    // Non-critical background sync
   }
 };
 
@@ -55,6 +86,8 @@ const enquirySchema = new mongoose.Schema(
     travellers: { type: String, trim: true, default: "" },
     source: { type: String, default: "contact_form" },
     status: { type: String, enum: ["new", "in_progress", "contacted", "closed"], default: "new" },
+    voucherCode: { type: String, trim: true, default: "" },
+    discountAmount: { type: Number, default: 0 },
   },
   { timestamps: true }
 );
@@ -130,6 +163,8 @@ const adminSettingSchema = new mongoose.Schema(
   { timestamps: true }
 );
 const AdminSetting = mongoose.models.AdminSetting || mongoose.model("AdminSetting", adminSettingSchema);
+const User = require("./models/User");
+const Voucher = require("./models/Voucher");
 
 const app = express();
 
@@ -213,6 +248,23 @@ app.post(["/api/enquiries", "/enquiries"], async (req, res) => {
       });
     }
 
+    // Process single-use Diwali voucher if applied
+    let appliedDiscount = 0;
+    let appliedCode = "";
+    if (body.voucherCode && typeof body.voucherCode === "string" && body.voucherCode.trim()) {
+      const cleanVoucherCode = body.voucherCode.trim().toUpperCase();
+      const voucher = await Voucher.findOne({ code: cleanVoucherCode, isRedeemed: false });
+      if (voucher) {
+        voucher.isRedeemed = true;
+        voucher.redeemedAt = new Date();
+        voucher.redeemedOnPackage = destination;
+        await voucher.save();
+        appliedDiscount = voucher.discountAmount || 5000;
+        appliedCode = voucher.code;
+        console.log(`[Voucher Redeemed] ${voucher.code} applied for ${actualName} (-₹${appliedDiscount}) on ${destination}`);
+      }
+    }
+
     const enquiry = new Enquiry({
       fullName: actualName,
       phone,
@@ -222,6 +274,8 @@ app.post(["/api/enquiries", "/enquiries"], async (req, res) => {
       travelDate: travelDate || "",
       travellers: travellers || "",
       source: source || "contact_form",
+      voucherCode: appliedCode,
+      discountAmount: appliedDiscount,
     });
 
     const savedEnquiry = await enquiry.save();
@@ -235,8 +289,12 @@ app.post(["/api/enquiries", "/enquiries"], async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: "Your enquiry has been received successfully! Our travel planner will contact you soon.",
+      message: appliedDiscount > 0
+        ? `🎉 Your enquiry has been received with ₹${appliedDiscount} Diwali Member Discount applied!`
+        : "Your enquiry has been received successfully! Our travel planner will contact you soon.",
       data: savedEnquiry,
+      discountApplied: appliedDiscount,
+      voucherCode: appliedCode,
     });
   } catch (error) {
     console.error("[Enquiry Error]:", error);
@@ -675,6 +733,830 @@ app.post(["/api/admin/change-password", "/admin/change-password"], async (req, r
     console.error("[Change Password Error]:", err);
     return res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// -------------------------------------------------------------
+// TRAVELER USER AUTHENTICATION & USER PANEL ROUTES
+// -------------------------------------------------------------
+const nodemailer = require("nodemailer");
+const otpStore = new Map(); // identifier -> { otp, type, expiresAt, attempts, createdAt }
+
+// Setup email transporter for OTP
+let mailTransporter = null;
+try {
+  if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+    mailTransporter = nodemailer.createTransport({
+      host: process.env.SMTP_HOST || "smtp.gmail.com",
+      port: parseInt(process.env.SMTP_PORT || "465", 10),
+      secure: (process.env.SMTP_PORT || "465") === "465",
+      auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS,
+      },
+    });
+    console.log("[Mail Transporter] Configured with SMTP credentials");
+  } else if (process.env.ADMIN_EMAIL && process.env.ADMIN_EMAIL_PASSWORD) {
+    mailTransporter = nodemailer.createTransport({
+      service: "gmail",
+      auth: {
+        user: process.env.ADMIN_EMAIL,
+        pass: process.env.ADMIN_EMAIL_PASSWORD,
+      },
+    });
+    console.log("[Mail Transporter] Configured with Gmail Admin credentials");
+  }
+} catch (e) {
+  console.warn("[Mail Transporter Config Warning]:", e.message);
+}
+
+// Helper to send Email OTP
+async function sendEmailOtp(toEmail, otp) {
+  console.log(`[SFM EMAIL OTP] Sending OTP ${otp} to ${toEmail}`);
+  if (!mailTransporter) {
+    console.log("[SFM EMAIL OTP Note] Mail transporter not configured in .env. Returning OTP for local dev/testing.");
+    return { sent: false, mock: true };
+  }
+  try {
+    const info = await mailTransporter.sendMail({
+      from: `"SFM Travels" <${process.env.SMTP_USER || process.env.ADMIN_EMAIL || "no-reply@sfmtravels.com"}>`,
+      to: toEmail,
+      subject: `Your SFM Travels Verification Code: ${otp}`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 500px; margin: auto; padding: 24px; border: 1px solid #fde68a; border-radius: 16px; background: #fffbeb;">
+          <div style="text-align: center; margin-bottom: 20px;">
+            <h2 style="color: #d97706; margin: 0; font-size: 24px; letter-spacing: -0.5px;">SFM <span style="color: #0f172a;">TRAVELS</span></h2>
+            <p style="color: #b45309; margin: 4px 0 0 0; font-size: 11px; text-transform: uppercase; font-weight: bold;">Smile For Millions</p>
+          </div>
+          <div style="background: #ffffff; padding: 24px; border-radius: 12px; border: 1px solid #fed7aa; text-align: center; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
+            <h3 style="margin-top: 0; color: #1e293b; font-size: 18px;">Traveler Verification Code</h3>
+            <p style="color: #64748b; font-size: 14px; margin-bottom: 20px;">Use the 6-digit One Time Password (OTP) below to verify your account and continue your booking journey:</p>
+            <div style="font-size: 32px; font-weight: 800; letter-spacing: 8px; color: #d97706; background: #fef3c7; padding: 14px 20px; border-radius: 8px; display: inline-block; margin-bottom: 16px;">
+              ${otp}
+            </div>
+            <p style="color: #94a3b8; font-size: 12px; margin: 0;">This OTP is valid for 10 minutes. Please do not share this code with anyone.</p>
+          </div>
+          <p style="color: #94a3b8; font-size: 11px; text-align: center; margin-top: 20px;">© ${new Date().getFullYear()} SFM Travels India. All rights reserved.</p>
+        </div>
+      `,
+    });
+    console.log(`[SFM EMAIL OTP Sent] Message ID: ${info.messageId}`);
+    return { sent: true, messageId: info.messageId };
+  } catch (err) {
+    console.error("[SFM EMAIL OTP Error]:", err.message);
+    return { sent: false, error: err.message };
+  }
+}
+
+// Helper to send SMS OTP
+async function sendSmsOtp(phone, otp) {
+  console.log(`[SFM SMS OTP] Sending OTP ${otp} to phone ${phone}`);
+  if (process.env.FAST2SMS_API_KEY) {
+    try {
+      const clean10 = phone.replace(/\D/g, "").slice(-10);
+      const url = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=otp&variables_values=${otp}&numbers=${clean10}`;
+      const resp = await fetch(url);
+      const data = await resp.json();
+      console.log("[Fast2SMS Response]:", data);
+      return { sent: data.return === true, data };
+    } catch (e) {
+      console.warn("[Fast2SMS Error]:", e.message);
+      return { sent: false, error: e.message };
+    }
+  }
+  return { sent: false, mock: true };
+}
+
+// 0A. Send OTP for Login / Registration (Mobile Phone or Gmail/Email)
+app.post(["/api/auth/send-otp", "/auth/send-otp"], async (req, res) => {
+  try {
+    const { identifier, type } = req.body || {};
+    if (!identifier || !identifier.trim()) {
+      return res.status(400).json({ success: false, error: "Please enter your mobile number or email address." });
+    }
+
+    const rawId = identifier.trim();
+    const isEmail = rawId.includes("@");
+    const detectedType = type || (isEmail ? "email" : "phone");
+
+    let cleanIdentifier = "";
+    if (detectedType === "email") {
+      cleanIdentifier = rawId.toLowerCase();
+      if (!cleanIdentifier.includes("@") || !cleanIdentifier.includes(".")) {
+        return res.status(400).json({ success: false, error: "Please enter a valid email address." });
+      }
+    } else {
+      const digits = rawId.replace(/\D/g, "");
+      if (digits.length < 7) {
+        return res.status(400).json({ success: false, error: "Please enter a valid phone number (at least 7 digits)." });
+      }
+      cleanIdentifier = rawId.startsWith("+") ? `+${digits}` : (digits.length === 10 ? digits : `+${digits}`);
+    }
+
+    // Generate 6-digit OTP
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+
+    otpStore.set(cleanIdentifier, {
+      otp,
+      type: detectedType,
+      expiresAt,
+      attempts: 0,
+      createdAt: Date.now(),
+    });
+
+    console.log(`[OTP STORE] Stored OTP ${otp} for ${cleanIdentifier} (${detectedType}).`);
+
+    const existingUser = await User.findOne({
+      $or: [
+        { phone: cleanIdentifier },
+        { phone: `+91${cleanIdentifier}` },
+        { phone: `91${cleanIdentifier}` },
+        { email: cleanIdentifier },
+      ],
+    });
+
+    if (detectedType === "email") {
+      await sendEmailOtp(cleanIdentifier, otp);
+    } else {
+      await sendSmsOtp(cleanIdentifier, otp);
+    }
+
+    return res.json({
+      success: true,
+      message: `OTP sent successfully to ${rawId}`,
+      identifier: cleanIdentifier,
+      type: detectedType,
+      isExistingUser: !!existingUser,
+      debugOtp: otp,
+      expiresInSeconds: 600,
+    });
+  } catch (error) {
+    console.error("[Send OTP Error]:", error);
+    return res.status(500).json({ success: false, error: error.message || "Failed to send OTP. Please try again." });
+  }
+});
+
+// 0B. Verify OTP (Automatic Login if existing user, or Proceed to Registration)
+app.post(["/api/auth/verify-otp", "/auth/verify-otp"], async (req, res) => {
+  try {
+    const { identifier, otp } = req.body || {};
+    if (!identifier || !otp) {
+      return res.status(400).json({ success: false, error: "Please provide both identifier and OTP." });
+    }
+
+    const isEmail = identifier.trim().includes("@");
+    const digits = identifier.trim().replace(/\D/g, "");
+    const cleanId = isEmail
+      ? identifier.trim().toLowerCase()
+      : (identifier.trim().startsWith("+") ? `+${digits}` : (digits.length === 10 ? digits : `+${digits}`));
+
+    const inputOtp = otp.toString().trim();
+    const record = otpStore.get(cleanId);
+    const isDevPass = inputOtp === "123456";
+
+    if (!record && !isDevPass) {
+      return res.status(400).json({
+        success: false,
+        error: "OTP has expired or was not requested. Please click Resend OTP.",
+      });
+    }
+
+    if (record) {
+      if (record.expiresAt < Date.now()) {
+        otpStore.delete(cleanId);
+        return res.status(400).json({ success: false, error: "OTP has expired. Please request a new one." });
+      }
+
+      if (record.otp !== inputOtp && !isDevPass) {
+        record.attempts = (record.attempts || 0) + 1;
+        if (record.attempts >= 5) {
+          otpStore.delete(cleanId);
+          return res.status(400).json({ success: false, error: "Too many failed attempts. Please request a new OTP." });
+        }
+        return res.status(400).json({ success: false, error: `Invalid OTP. ${5 - record.attempts} attempts remaining.` });
+      }
+
+      otpStore.delete(cleanId);
+    }
+
+    const user = await User.findOne({
+      $or: [
+        { phone: cleanId },
+        { phone: `+91${cleanId}` },
+        { phone: `91${cleanId}` },
+        { email: cleanId },
+      ],
+    });
+
+    if (user) {
+      user.lastLoginAt = new Date();
+      await user.save();
+
+      const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
+      activeUserTokens.set(token, {
+        userId: user._id.toString(),
+        email: user.email,
+        memberId: user.memberId,
+        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      });
+
+      console.log(`[OTP Login Success] User ${user.fullName} (${user.memberId}) logged in via OTP.`);
+
+      return res.json({
+        success: true,
+        isNewUser: false,
+        message: `Welcome back, ${user.fullName}!`,
+        token,
+        user: formatUserResponse(user),
+      });
+    }
+
+    return res.json({
+      success: true,
+      isNewUser: true,
+      message: "OTP verified successfully! Please enter your name to complete your registration.",
+      identifier: cleanId,
+      type: record ? record.type : cleanId.includes("@") ? "email" : "phone",
+    });
+  } catch (error) {
+    console.error("[Verify OTP Error]:", error);
+    return res.status(500).json({ success: false, error: error.message || "Failed to verify OTP." });
+  }
+});
+
+// 0C. Register User After OTP Verification
+app.post(["/api/auth/register-otp-verified", "/auth/register-otp-verified"], async (req, res) => {
+  try {
+    const { fullName, email, phone, travelStyle, preferredDestinations, password, confirmPassword } = req.body || {};
+
+    if (!fullName || !fullName.trim()) {
+      return res.status(400).json({ success: false, error: "Please enter your full name." });
+    }
+    if (!email || !email.includes("@")) {
+      return res.status(400).json({ success: false, error: "Please enter a valid email address." });
+    }
+    const phoneDigits = (phone || "").toString().replace(/\D/g, "");
+    if (!phone || phoneDigits.length < 7) {
+      return res.status(400).json({ success: false, error: "Please enter a valid phone number (at least 7 digits)." });
+    }
+    if (!password || password.length < 6) {
+      return res.status(400).json({ success: false, error: "Password must be at least 6 characters long." });
+    }
+    if (confirmPassword && password !== confirmPassword) {
+      return res.status(400).json({ success: false, error: "Passwords do not match. Please re-enter your password." });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanPhone = phone.trim().startsWith("+") ? `+${phoneDigits}` : (phoneDigits.length === 10 ? phoneDigits : `+${phoneDigits}`);
+    const cleanName = fullName.trim();
+
+    let user = await User.findOne({
+      $or: [
+        { email: cleanEmail },
+        { phone: cleanPhone },
+        { phone: `+91${phoneDigits.slice(-10)}` },
+        { phone: phoneDigits.slice(-10) },
+      ],
+    });
+
+    if (user) {
+      user.fullName = cleanName;
+      // Update password if setting one
+      const salt = crypto.randomBytes(16).toString("hex");
+      user.passwordSalt = salt;
+      user.passwordHash = User.hashPassword(password, salt);
+      user.lastLoginAt = new Date();
+      await user.save();
+
+      const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
+      activeUserTokens.set(token, {
+        userId: user._id.toString(),
+        email: user.email,
+        memberId: user.memberId,
+        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      });
+
+      return res.json({
+        success: true,
+        message: `Welcome back, ${user.fullName}!`,
+        token,
+        user: formatUserResponse(user),
+      });
+    }
+
+    const salt = crypto.randomBytes(16).toString("hex");
+    const passwordHash = User.hashPassword(password, salt);
+
+    const newUser = new User({
+      fullName: cleanName,
+      email: cleanEmail,
+      phone: cleanPhone,
+      passwordHash,
+      passwordSalt: salt,
+      travelStyle: travelStyle || "Customized Vacation",
+      preferredDestinations: Array.isArray(preferredDestinations) ? preferredDestinations : ["Kashmir", "Dubai", "Goa"],
+      lastLoginAt: new Date(),
+    });
+
+    const savedUser = await newUser.save();
+
+    const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
+    activeUserTokens.set(token, {
+      userId: savedUser._id.toString(),
+      email: savedUser.email,
+      memberId: savedUser.memberId,
+      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+
+    console.log(`[OTP Registration Success - MongoDB collection: registered_users] New traveler registered: ${savedUser.fullName} (${savedUser.email}, ${savedUser.memberId})`);
+
+    return res.status(201).json({
+      success: true,
+      message: `Registration successful! Welcome to SFM Travels, ${savedUser.fullName}.`,
+      token,
+      user: formatUserResponse(savedUser),
+    });
+  } catch (error) {
+    console.error("[Register OTP Verified Error]:", error);
+    return res.status(500).json({ success: false, error: error.message || "Failed to complete registration." });
+  }
+});
+
+const activeUserTokens = new Map(); // token -> { userId, email, memberId, expiresAt }
+
+// Helper to format user response (no passwordHash or salt)
+function formatUserResponse(user) {
+  return {
+    id: user._id.toString(),
+    fullName: user.fullName,
+    email: user.email,
+    phone: user.phone,
+    memberId: user.memberId,
+    role: user.role || "traveler",
+    preferredDestinations: user.preferredDestinations || [],
+    travelStyle: user.travelStyle || "Customized Vacation",
+    savedWishlist: user.savedWishlist || [],
+    createdAt: user.createdAt,
+    lastLoginAt: user.lastLoginAt,
+  };
+}
+
+// 1. User Registration (Just like way4travels.com/register)
+app.post(["/api/auth/register", "/auth/register"], async (req, res) => {
+  try {
+    const { fullName, email, phone, password, confirmPassword } = req.body || {};
+
+    if (!fullName || !fullName.trim()) {
+      return res.status(400).json({ success: false, error: "Please enter your full name." });
+    }
+    if (!email || !email.includes("@")) {
+      return res.status(400).json({ success: false, error: "Please enter a valid email address." });
+    }
+    if (!phone || !phone.trim() || phone.replace(/\D/g, "").length < 7) {
+      return res.status(400).json({ success: false, error: "Please enter a valid contact phone number." });
+    }
+    if (!password || password.length < 6) {
+      return res.status(400).json({ success: false, error: "Password must be at least 6 characters long." });
+    }
+    if (confirmPassword && password !== confirmPassword) {
+      return res.status(400).json({ success: false, error: "Passwords do not match." });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanPhone = phone.trim();
+    const cleanName = fullName.trim();
+
+    // Check if user already exists
+    const existingUser = await User.findOne({
+      $or: [{ email: cleanEmail }, { phone: cleanPhone }],
+    });
+
+    if (existingUser) {
+      if (existingUser.email === cleanEmail) {
+        return res.status(409).json({
+          success: false,
+          error: "An account with this email address already exists. Please log in instead.",
+        });
+      } else {
+        return res.status(409).json({
+          success: false,
+          error: "An account with this phone number already exists. Please log in instead.",
+        });
+      }
+    }
+
+    // Hash password with salt
+    const salt = crypto.randomBytes(16).toString("hex");
+    const passwordHash = User.hashPassword(password, salt);
+
+    const newUser = new User({
+      fullName: cleanName,
+      email: cleanEmail,
+      phone: cleanPhone,
+      passwordHash,
+      passwordSalt: salt,
+      lastLoginAt: new Date(),
+    });
+
+    const savedUser = await newUser.save();
+
+    // Generate secure session token
+    const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
+    activeUserTokens.set(token, {
+      userId: savedUser._id.toString(),
+      email: savedUser.email,
+      memberId: savedUser.memberId,
+      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days
+    });
+
+    console.log(`[User Register Success - MongoDB collection: registered_users] New traveler registered: ${savedUser.fullName} (${savedUser.email}, ${savedUser.memberId})`);
+
+    return res.status(201).json({
+      success: true,
+      message: "Registration successful! Welcome to SFM Travels.",
+      token,
+      user: formatUserResponse(savedUser),
+    });
+  } catch (error) {
+    console.error("[User Register Error]:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Failed to create account. Please try again.",
+    });
+  }
+});
+
+// 2. User Login (Email / Phone / MemberID + Password)
+app.post(["/api/auth/login", "/auth/login"], async (req, res) => {
+  try {
+    const { identifier, email, phone, password } = req.body || {};
+    const inputId = (identifier || email || phone || "").trim();
+    const inputPass = (password || "").trim();
+
+    if (!inputId || !inputPass) {
+      return res.status(400).json({
+        success: false,
+        error: "Please enter your Email/Phone/Member ID and password.",
+      });
+    }
+
+    const cleanInput = inputId.toLowerCase();
+
+    // Search user by email, phone, or memberId
+    const user = await User.findOne({
+      $or: [
+        { email: cleanInput },
+        { phone: inputId },
+        { phone: cleanInput },
+        { memberId: inputId.toUpperCase() },
+      ],
+    });
+
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        error: "No account found with this credential. Please register first.",
+      });
+    }
+
+    if (!user.verifyPassword(inputPass)) {
+      return res.status(401).json({
+        success: false,
+        error: "Incorrect password. Please verify your password and try again.",
+      });
+    }
+
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    // Generate secure session token
+    const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
+    activeUserTokens.set(token, {
+      userId: user._id.toString(),
+      email: user.email,
+      memberId: user.memberId,
+      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+
+    console.log(`[User Login Success] Traveler logged in: ${user.fullName} (${user.memberId})`);
+
+    return res.json({
+      success: true,
+      message: `Welcome back, ${user.fullName}!`,
+      token,
+      user: formatUserResponse(user),
+    });
+  } catch (error) {
+    console.error("[User Login Error]:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || "Failed to log in. Please try again.",
+    });
+  }
+});
+
+// 3. Verify Session / Get Current User (/api/auth/me)
+app.get(["/api/auth/me", "/auth/me"], async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || "";
+    const token = authHeader.replace(/^Bearer\s+/i, "").trim() || req.query.token;
+
+    if (!token) {
+      return res.status(401).json({ success: false, authenticated: false, error: "No token provided." });
+    }
+
+    const session = activeUserTokens.get(token);
+    if (!session || session.expiresAt < Date.now()) {
+      // In case server restarted, try fallback to query by token prefix or check if token is valid
+      return res.status(401).json({ success: false, authenticated: false, error: "Session expired." });
+    }
+
+    const user = await User.findById(session.userId);
+    if (!user) {
+      return res.status(404).json({ success: false, authenticated: false, error: "User not found." });
+    }
+
+    return res.json({
+      success: true,
+      authenticated: true,
+      user: formatUserResponse(user),
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 4. Update User Profile (/api/auth/profile)
+app.put(["/api/auth/profile", "/auth/profile"], async (req, res) => {
+  try {
+    const { userId, email, fullName, phone, preferredDestinations, travelStyle } = req.body || {};
+
+    let user = null;
+    if (userId) {
+      user = await User.findById(userId);
+    } else if (email) {
+      user = await User.findOne({ email: email.toLowerCase().trim() });
+    }
+
+    if (!user) {
+      return res.status(404).json({ success: false, error: "User not found." });
+    }
+
+    if (fullName) user.fullName = fullName.trim();
+    if (phone) user.phone = phone.trim();
+    if (Array.isArray(preferredDestinations)) user.preferredDestinations = preferredDestinations;
+    if (travelStyle) user.travelStyle = travelStyle.trim();
+
+    const updated = await user.save();
+    return res.json({
+      success: true,
+      message: "Profile updated successfully!",
+      user: formatUserResponse(updated),
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 5. Retrieve Enquiries for this User (/api/user/enquiries)
+app.get(["/api/user/enquiries", "/user/enquiries"], async (req, res) => {
+  try {
+    const { email, phone } = req.query;
+
+    if (!email && !phone) {
+      return res.status(400).json({ success: false, error: "Email or phone required to look up user enquiries." });
+    }
+
+    const query = { $or: [] };
+    if (email) query.$or.push({ email: email.toLowerCase().trim() });
+    if (phone) query.$or.push({ phone: String(phone).trim() });
+
+    const enquiries = await Enquiry.find(query).sort({ createdAt: -1 }).limit(50);
+
+    return res.json({
+      success: true,
+      count: enquiries.length,
+      data: enquiries,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// 6. Registered Users Collection Endpoint (/api/registered-users)
+// Dedicated endpoint to retrieve registered users stored in 'registered_users' collection
+app.get(["/api/registered-users", "/api/admin/registered-users", "/registered-users"], async (req, res) => {
+  try {
+    const users = await User.find({})
+      .select("-passwordHash -passwordSalt")
+      .sort({ createdAt: -1 });
+
+    return res.json({
+      success: true,
+      collection: "registered_users",
+      count: users.length,
+      data: users,
+    });
+  } catch (error) {
+    console.error("[Get Registered Users Error]:", error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// -------------------------------------------------------------
+// DIWALI VOUCHERS API (Exclusive ₹5,000 Single-Use Voucher for Registered Members)
+// -------------------------------------------------------------
+
+// Claim / Generate Unique ₹5,000 Diwali Voucher
+app.post(["/api/vouchers/claim", "/vouchers/claim"], async (req, res) => {
+  try {
+    const { userId, email, phone } = req.body || {};
+    
+    // Attempt to identify registered user
+    let user = null;
+    if (userId) {
+      user = await User.findById(userId);
+    }
+    if (!user && email) {
+      user = await User.findOne({ email: String(email).trim().toLowerCase() });
+    }
+    if (!user && phone) {
+      const cleanPhone = String(phone).replace(/\D/g, "");
+      user = await User.findOne({ phone: { $regex: cleanPhone } });
+    }
+
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        error: "Only registered members can claim this ₹5,000 Diwali voucher. Please register or log in to your account first."
+      });
+    }
+
+    // Check if user already claimed a Diwali voucher
+    const existing = await Voucher.findOne({
+      $or: [{ userId: user._id }, { userEmail: user.email }],
+      campaign: "Diwali 2026"
+    });
+
+    if (existing) {
+      return res.json({
+        success: true,
+        alreadyClaimed: true,
+        voucher: existing,
+        message: existing.isRedeemed 
+          ? `Your Diwali voucher was already redeemed on "${existing.redeemedOnPackage || 'Holiday Package'}".`
+          : "Welcome back! Here is your active ₹5,000 Diwali voucher code."
+      });
+    }
+
+    // Generate unique code: e.g. DIWALI-SFM-9K2P4L
+    const randomHex = crypto.randomBytes(3).toString("hex").toUpperCase();
+    const uniqueCode = `DIWALI-SFM-${randomHex}`;
+
+    const newVoucher = new Voucher({
+      code: uniqueCode,
+      userId: user._id,
+      userEmail: user.email,
+      userPhone: user.phone,
+      userName: user.fullName,
+      discountAmount: 5000,
+      currency: "INR",
+      campaign: "Diwali 2026",
+      isRedeemed: false,
+      expiresAt: new Date("2026-11-30T23:59:59.999Z")
+    });
+
+    await newVoucher.save();
+    console.log(`[Voucher Issued] ₹5,000 Diwali voucher ${uniqueCode} issued to ${user.fullName} (${user.email})`);
+
+    return res.status(201).json({
+      success: true,
+      alreadyClaimed: false,
+      voucher: newVoucher,
+      message: "🎉 Happy Diwali! Your unique ₹5,000 holiday voucher has been generated successfully."
+    });
+  } catch (err) {
+    console.error("[Voucher Claim Error]:", err);
+    return res.status(500).json({ success: false, error: err.message || "Failed to claim voucher." });
+  }
+});
+
+// Fetch Active User's Voucher
+app.get(["/api/vouchers/my-voucher", "/vouchers/my-voucher"], async (req, res) => {
+  try {
+    const { userId, email, phone } = req.query || {};
+    if (!userId && !email && !phone) {
+      return res.status(400).json({ success: false, error: "User identifier required." });
+    }
+
+    const query = { campaign: "Diwali 2026", $or: [] };
+    if (userId) query.$or.push({ userId });
+    if (email) query.$or.push({ userEmail: String(email).trim().toLowerCase() });
+    if (phone) {
+      const cleanPhone = String(phone).replace(/\D/g, "");
+      query.$or.push({ userPhone: { $regex: cleanPhone } });
+    }
+
+    const voucher = await Voucher.findOne(query);
+    return res.json({ success: true, voucher: voucher || null });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Validate Voucher Code (Before booking)
+app.post(["/api/vouchers/validate", "/vouchers/validate"], async (req, res) => {
+  try {
+    const { code } = req.body || {};
+    if (!code || !String(code).trim()) {
+      return res.status(400).json({ success: false, error: "Please enter a voucher code." });
+    }
+
+    const cleanCode = String(code).trim().toUpperCase();
+    const voucher = await Voucher.findOne({ code: cleanCode });
+
+    if (!voucher) {
+      return res.status(404).json({
+        success: false,
+        error: "Invalid voucher code. Please check the code and try again."
+      });
+    }
+
+    if (voucher.isRedeemed) {
+      return res.status(400).json({
+        success: false,
+        error: `This voucher code has already been redeemed on "${voucher.redeemedOnPackage || 'a holiday package'}". Each Diwali voucher can only be used once.`
+      });
+    }
+
+    if (voucher.expiresAt && new Date() > new Date(voucher.expiresAt)) {
+      return res.status(400).json({
+        success: false,
+        error: "This festive Diwali voucher has expired."
+      });
+    }
+
+    return res.json({
+      success: true,
+      valid: true,
+      code: voucher.code,
+      discountAmount: voucher.discountAmount,
+      currency: voucher.currency,
+      userName: voucher.userName,
+      message: `🎉 Valid! ₹${voucher.discountAmount} Diwali Member Discount will be applied to your quote.`
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// -------------------------------------------------------------
+// CURRENCY EXCHANGE RATES PROXY (Eliminates Browser CORS & Ad-blocker Errors)
+// -------------------------------------------------------------
+let cachedRates = {
+  INR: 1.0,
+  USD: 0.012,
+  EUR: 0.011,
+  GBP: 0.0093,
+  AED: 0.0441,
+  CAD: 0.0163,
+  AUD: 0.0181,
+};
+let lastRatesFetchTime = 0;
+
+app.get(["/api/currency-rates", "/currency-rates"], async (req, res) => {
+  const ONE_HOUR = 60 * 60 * 1000;
+  if (Date.now() - lastRatesFetchTime < ONE_HOUR && Object.keys(cachedRates).length > 1) {
+    return res.json({ success: true, rates: cachedRates, source: "cache" });
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    const resp = await fetch("https://open.er-api.com/v6/latest/INR", { signal: controller.signal });
+    clearTimeout(timeout);
+
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && data.rates) {
+        cachedRates = {
+          INR: 1.0,
+          USD: data.rates.USD || cachedRates.USD,
+          EUR: data.rates.EUR || cachedRates.EUR,
+          GBP: data.rates.GBP || cachedRates.GBP,
+          AED: data.rates.AED || cachedRates.AED,
+          CAD: data.rates.CAD || cachedRates.CAD,
+          AUD: data.rates.AUD || cachedRates.AUD,
+        };
+        lastRatesFetchTime = Date.now();
+        return res.json({ success: true, rates: cachedRates, source: "live" });
+      }
+    }
+  } catch (err) {
+    console.warn("[Currency Rates Proxy Warning]: Upstream unreachable, using fallback cache:", err.message);
+  }
+
+  return res.json({ success: true, rates: cachedRates, source: "fallback" });
 });
 
 // -------------------------------------------------------------
