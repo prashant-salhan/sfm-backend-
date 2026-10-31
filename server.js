@@ -827,23 +827,28 @@ async function sendSmsOtp(phone, otp) {
   // 1. Fast2SMS (Indian Mobile Networks: Jio, Airtel, Vi, BSNL)
   if (process.env.FAST2SMS_API_KEY) {
     try {
-      // Quick SMS route with the custom Welcome message
-      const f2sQuickUrl = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=q&message=${encodeURIComponent(welcomeMessage)}&language=english&flash=0&numbers=${clean10}`;
-      const resp = await fetch(f2sQuickUrl);
-      const data = await resp.json();
-      console.log("[Fast2SMS Quick SMS Response]:", data);
-      if (data.return === true) {
+      // Direct Fast2SMS OTP Route
+      const f2sOtpUrl = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=otp&variables_values=${otp}&numbers=${clean10}`;
+      const otpResp = await fetch(f2sOtpUrl);
+      const otpData = await otpResp.json();
+      console.log("[Fast2SMS OTP Route Response]:", otpData);
+      if (otpData.return === true) {
         smsSent = true;
+        console.log(`[Fast2SMS SUCCESS] SMS OTP successfully sent to +91${clean10}`);
       } else {
-        // Fallback to Fast2SMS OTP route
-        const f2sOtpUrl = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=otp&variables_values=${otp}&numbers=${clean10}`;
-        const otpResp = await fetch(f2sOtpUrl);
-        const otpData = await otpResp.json();
-        console.log("[Fast2SMS OTP Route Response]:", otpData);
-        smsSent = otpData.return === true;
+        console.warn("[Fast2SMS Dispatch Notice]:", otpData.message || "Failed to dispatch via OTP route");
+        // Try Quick SMS route with full welcome message as fallback
+        const f2sQuickUrl = `https://www.fast2sms.com/dev/bulkV2?authorization=${process.env.FAST2SMS_API_KEY}&route=q&message=${encodeURIComponent(welcomeMessage)}&language=english&flash=0&numbers=${clean10}`;
+        const qResp = await fetch(f2sQuickUrl);
+        const qData = await qResp.json();
+        console.log("[Fast2SMS Quick Route Response]:", qData);
+        if (qData.return === true) {
+          smsSent = true;
+          console.log(`[Fast2SMS SUCCESS] Quick SMS successfully sent to +91${clean10}`);
+        }
       }
     } catch (e) {
-      console.warn("[Fast2SMS Error]:", e.message);
+      console.warn("[Fast2SMS Network Error]:", e.message);
     }
   }
 
@@ -952,7 +957,6 @@ app.post(["/api/auth/send-otp", "/auth/send-otp"], async (req, res) => {
       type: detectedType,
       isExistingUser: !!existingUser,
       smsSent: smsResult.smsSent,
-      debugOtp: otp,
       expiresInSeconds: 600,
     });
   } catch (error) {
