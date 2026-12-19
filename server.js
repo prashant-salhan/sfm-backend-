@@ -820,23 +820,38 @@ async function sendEmailOtp(toEmail, otp) {
   const fromEmail = process.env.SMTP_USER || process.env.ADMIN_EMAIL || "sfmtravelsorg@gmail.com";
   const subject = `Your SFM Travels Verification Code: ${otp}`;
   const html = buildOtpEmailHtml(otp);
+  let lastError = "";
 
   // 1. Google Apps Script HTTPS Webhook (Port 443 — bypasses Render Free Tier SMTP block)
-  if (process.env.GMAIL_WEBHOOK_URL) {
+  const webhookUrl = (process.env.GMAIL_WEBHOOK_URL || "").trim();
+  if (webhookUrl) {
     try {
-      const resp = await fetch(process.env.GMAIL_WEBHOOK_URL, {
+      const resp = await fetch(webhookUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "SFM-Travels-Backend/1.0",
+        },
         body: JSON.stringify({ to: toEmail, subject, html, otp }),
-        signal: AbortSignal.timeout(8000),
+        redirect: "follow",
+        signal: AbortSignal.timeout(9000),
       });
-      if (resp.ok) {
-        console.log(`[SFM EMAIL OTP Sent via Gmail Webhook] Status: ${resp.status}`);
+      const bodyText = await resp.text().catch(() => "");
+      const looksLikeLoginHtml = bodyText.includes("ServiceLogin") || bodyText.includes("accounts.google.com");
+      if (resp.ok && !looksLikeLoginHtml) {
+        console.log(`[SFM EMAIL OTP Sent via Gmail Webhook] Status: ${resp.status} Body: ${bodyText.slice(0, 120)}`);
         return { sent: true, provider: "gmail_webhook" };
       }
+      lastError = looksLikeLoginHtml
+        ? "gmail_webhook_requires_anyone_access"
+        : `gmail_webhook_http_${resp.status}`;
+      console.warn(`[Gmail Webhook Failed] Status=${resp.status} Body=${bodyText.slice(0, 200)}`);
     } catch (err) {
+      lastError = `gmail_webhook_err_${err.message}`;
       console.warn("[Gmail Webhook Error]:", err.message);
     }
+  } else {
+    lastError = "no_https_webhook";
   }
 
   // 2. Brevo HTTPS Email API (Port 443 — free 300/day, sends as your Gmail without SMTP ports)
@@ -862,8 +877,10 @@ async function sendEmailOtp(toEmail, otp) {
         console.log(`[SFM EMAIL OTP Sent via Brevo] Message ID: ${data.messageId || "ok"}`);
         return { sent: true, provider: "brevo", messageId: data.messageId };
       }
+      lastError = `brevo_http_${resp.status}`;
       console.warn("[Brevo Email API Error]:", data.message || resp.status);
     } catch (err) {
+      lastError = `brevo_err_${err.message}`;
       console.warn("[Brevo Email Network Error]:", err.message);
     }
   }
@@ -890,8 +907,10 @@ async function sendEmailOtp(toEmail, otp) {
         console.log(`[SFM EMAIL OTP Sent via Resend] ID: ${data.id || "ok"}`);
         return { sent: true, provider: "resend", messageId: data.id };
       }
+      lastError = `resend_http_${resp.status}`;
       console.warn("[Resend Email API Error]:", data.message || resp.status);
     } catch (err) {
+      lastError = `resend_err_${err.message}`;
       console.warn("[Resend Email Network Error]:", err.message);
     }
   }
@@ -899,7 +918,7 @@ async function sendEmailOtp(toEmail, otp) {
   // 4. Direct SMTP (Nodemailer — works on localhost and paid Render instances)
   if (!mailTransporter) {
     console.log("[SFM EMAIL OTP Note] No email transport configured in .env.");
-    return { sent: false, mock: true };
+    return { sent: false, mock: true, error: lastError };
   }
   try {
     const info = await mailTransporter.sendMail({
@@ -912,7 +931,7 @@ async function sendEmailOtp(toEmail, otp) {
     return { sent: true, provider: "smtp", messageId: info.messageId };
   } catch (err) {
     console.error("[SFM EMAIL OTP SMTP Error]:", err.message);
-    return { sent: false, error: err.message };
+    return { sent: false, error: [lastError, `smtp_${err.message}`].filter(Boolean).join(" | ") };
   }
 }
 
@@ -1131,6 +1150,12 @@ app.post(["/api/auth/send-otp", "/auth/send-otp"], async (req, res) => {
       isExistingUser: !!existingUser,
       smsSent: smsResult.smsSent,
       emailSent: !!emailResult.sent,
+      deliveryDetail:
+        detectedType === "email"
+          ? emailResult.provider || emailResult.error || ""
+          : smsResult.smsSent
+            ? "sms"
+            : "sms_pending",
       expiresInSeconds: 600,
     });
   } catch (error) {
