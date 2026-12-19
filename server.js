@@ -18,31 +18,47 @@ const connectDB = async () => {
   const mongoSrvUri = (process.env.MONGO_URI && process.env.MONGO_URI.trim()) || "mongodb+srv://prashantsalhandev_db_user:RzsxTIMprSDQC0qf@sfm-travels.8fdo95v.mongodb.net/sfm_travels?retryWrites=true&w=majority&appName=SFM-TRAVELS";
 
   try {
-    const conn = await mongoose.connect(mongoDirectUri, {
-      serverSelectionTimeoutMS: 5000,
-    });
-    console.log(`MongoDB Connected (Direct): ${conn.connection.host}`);
-    syncRegisteredUsersCollection();
-    return;
-  } catch (directErr) {
-    console.warn("Direct connection failed, resetting connection state before SRV attempt:", directErr.message);
     try {
-      await mongoose.disconnect();
-    } catch (_) {}
-  }
+      const conn = await mongoose.connect(mongoDirectUri, {
+        serverSelectionTimeoutMS: 5000,
+      });
+      console.log(`MongoDB Connected (Direct): ${conn.connection.host}`);
+      syncRegisteredUsersCollection();
+      return;
+    } catch (directErr) {
+      console.warn("Direct connection failed, resetting connection state before SRV attempt:", directErr.message);
+      try {
+        await mongoose.disconnect();
+      } catch (_) {}
+    }
 
-  try {
-    const conn = await mongoose.connect(mongoSrvUri, {
-      serverSelectionTimeoutMS: 5000,
-    });
-    console.log(`MongoDB Connected (SRV): ${conn.connection.host}`);
-    syncRegisteredUsersCollection();
-  } catch (srvErr) {
-    lastDbError = srvErr.message;
-    console.error("MongoDB SRV Connection Failed:", srvErr.message);
+    try {
+      const conn = await mongoose.connect(mongoSrvUri, {
+        serverSelectionTimeoutMS: 5000,
+      });
+      console.log(`MongoDB Connected (SRV): ${conn.connection.host}`);
+      syncRegisteredUsersCollection();
+    } catch (srvErr) {
+      lastDbError = srvErr.message;
+      console.error("MongoDB SRV Connection Failed:", srvErr.message);
+    }
   } finally {
     isConnecting = false;
   }
+};
+
+// Ensure MongoDB Atlas is connected before running auth/database operations
+const ensureDbConnected = async (res) => {
+  if (mongoose.connection.readyState === 1) return true;
+  await connectDB();
+  if (mongoose.connection.readyState === 1) return true;
+  res.status(503).json({
+    success: false,
+    dbDisconnected: true,
+    error: "Database connection unavailable. Please ensure your IP is whitelisted in MongoDB Atlas Network Access.",
+    details: lastDbError || undefined,
+  });
+  return false;
 };
 
 // Sync legacy users into dedicated 'registered_users' collection in MongoDB
@@ -894,9 +910,70 @@ async function sendSmsOtp(phone, otp) {
   return { smsSent, welcomeMessage };
 }
 
+// Helper: build normalized MongoDB lookup query across email, phone variants, and memberId
+function buildUserLookupQuery(rawInput) {
+  const input = (rawInput || "").toString().trim();
+  const lower = input.toLowerCase();
+  const digits = input.replace(/\D/g, "");
+  const orConditions = [{ email: lower }, { phone: input }, { phone: lower }, { memberId: input.toUpperCase() }];
+
+  if (digits.length >= 7) {
+    orConditions.push({ phone: digits });
+    orConditions.push({ phone: `+${digits}` });
+    if (digits.length >= 10) {
+      const last10 = digits.slice(-10);
+      orConditions.push({ phone: last10 });
+      orConditions.push({ phone: `+91${last10}` });
+      orConditions.push({ phone: `91${last10}` });
+    }
+  }
+  return { $or: orConditions };
+}
+
+const SESSION_SECRET = process.env.SESSION_SECRET || process.env.ADMIN_PASSWORD || "sfm_travels_session_secret_2026";
+const activeUserTokens = new Map(); // token -> { userId, email, memberId, expiresAt }
+
+function generateSessionToken(user) {
+  const payloadObj = {
+    userId: user._id.toString(),
+    email: user.email,
+    memberId: user.memberId,
+    expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj)).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payloadB64).digest("base64url");
+  const token = `sfm_usr_${payloadB64}.${sig}`;
+  activeUserTokens.set(token, payloadObj);
+  return token;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const cached = activeUserTokens.get(token);
+  if (cached && cached.expiresAt > Date.now()) return cached;
+
+  if (!token.startsWith("sfm_usr_") || !token.includes(".")) return null;
+  const raw = token.slice("sfm_usr_".length);
+  const [payloadB64, sig] = raw.split(".");
+  if (!payloadB64 || !sig) return null;
+
+  const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(payloadB64).digest("base64url");
+  try {
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) return null;
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    if (!parsed.expiresAt || parsed.expiresAt < Date.now()) return null;
+    activeUserTokens.set(token, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 // 0A. Send OTP for Login / Registration (Mobile Phone or Gmail/Email)
 app.post(["/api/auth/send-otp", "/auth/send-otp"], async (req, res) => {
   try {
+    if (!(await ensureDbConnected(res))) return;
+
     const { identifier, type } = req.body || {};
     if (!identifier || !identifier.trim()) {
       return res.status(400).json({ success: false, error: "Please enter your mobile number or email address." });
@@ -934,29 +1011,33 @@ app.post(["/api/auth/send-otp", "/auth/send-otp"], async (req, res) => {
 
     console.log(`[OTP STORE] Stored OTP ${otp} for ${cleanIdentifier} (${detectedType}).`);
 
-    const existingUser = await User.findOne({
-      $or: [
-        { phone: cleanIdentifier },
-        { phone: `+91${cleanIdentifier}` },
-        { phone: `91${cleanIdentifier}` },
-        { email: cleanIdentifier },
-      ],
-    });
+    const existingUser = await User.findOne(buildUserLookupQuery(cleanIdentifier));
 
     let smsResult = { smsSent: false, welcomeMessage: "" };
+    let emailResult = { sent: false, mock: false };
     if (detectedType === "email") {
-      await sendEmailOtp(cleanIdentifier, otp);
+      emailResult = await sendEmailOtp(cleanIdentifier, otp);
     } else {
       smsResult = await sendSmsOtp(cleanIdentifier, otp);
     }
 
+    const responseMessage =
+      detectedType === "email"
+        ? emailResult.sent
+          ? `Verification OTP sent to your email ${cleanIdentifier}`
+          : `OTP generated for ${cleanIdentifier}. Check backend logs or configure SMTP credentials for live email delivery.`
+        : smsResult.smsSent
+          ? `Welcome to SFM Travels OTP sent via SMS to ${rawId}`
+          : `Verification OTP queued for ${rawId}`;
+
     return res.json({
       success: true,
-      message: `Welcome to SFM Travels OTP sent via SMS to ${rawId}`,
+      message: responseMessage,
       identifier: cleanIdentifier,
       type: detectedType,
       isExistingUser: !!existingUser,
       smsSent: smsResult.smsSent,
+      emailSent: !!emailResult.sent,
       expiresInSeconds: 600,
     });
   } catch (error) {
@@ -968,6 +1049,8 @@ app.post(["/api/auth/send-otp", "/auth/send-otp"], async (req, res) => {
 // 0B. Verify OTP (Automatic Login if existing user, or Proceed to Registration)
 app.post(["/api/auth/verify-otp", "/auth/verify-otp"], async (req, res) => {
   try {
+    if (!(await ensureDbConnected(res))) return;
+
     const { identifier, otp } = req.body || {};
     if (!identifier || !otp) {
       return res.status(400).json({ success: false, error: "Please provide both identifier and OTP." });
@@ -981,7 +1064,7 @@ app.post(["/api/auth/verify-otp", "/auth/verify-otp"], async (req, res) => {
 
     const inputOtp = otp.toString().trim();
     const record = otpStore.get(cleanId);
-    const isDevPass = inputOtp === "123456";
+    const isDevPass = process.env.NODE_ENV !== "production" && inputOtp === "123456";
 
     if (!record && !isDevPass) {
       return res.status(400).json({
@@ -1008,26 +1091,15 @@ app.post(["/api/auth/verify-otp", "/auth/verify-otp"], async (req, res) => {
       otpStore.delete(cleanId);
     }
 
-    const user = await User.findOne({
-      $or: [
-        { phone: cleanId },
-        { phone: `+91${cleanId}` },
-        { phone: `91${cleanId}` },
-        { email: cleanId },
-      ],
-    });
+    const user = await User.findOne(buildUserLookupQuery(cleanId));
 
     if (user) {
       user.lastLoginAt = new Date();
+      if (isEmail) user.emailVerified = true;
+      else user.phoneVerified = true;
       await user.save();
 
-      const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
-      activeUserTokens.set(token, {
-        userId: user._id.toString(),
-        email: user.email,
-        memberId: user.memberId,
-        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
-      });
+      const token = generateSessionToken(user);
 
       console.log(`[OTP Login Success] User ${user.fullName} (${user.memberId}) logged in via OTP.`);
 
@@ -1043,7 +1115,7 @@ app.post(["/api/auth/verify-otp", "/auth/verify-otp"], async (req, res) => {
     return res.json({
       success: true,
       isNewUser: true,
-      message: "OTP verified successfully! Please enter your name to complete your registration.",
+      message: "OTP verified successfully! Please complete your profile to finish registration.",
       identifier: cleanId,
       type: record ? record.type : cleanId.includes("@") ? "email" : "phone",
     });
@@ -1056,7 +1128,9 @@ app.post(["/api/auth/verify-otp", "/auth/verify-otp"], async (req, res) => {
 // 0C. Register User After OTP Verification
 app.post(["/api/auth/register-otp-verified", "/auth/register-otp-verified"], async (req, res) => {
   try {
-    const { fullName, email, phone, travelStyle, preferredDestinations, password, confirmPassword } = req.body || {};
+    if (!(await ensureDbConnected(res))) return;
+
+    const { fullName, email, phone, travelStyle, preferredDestinations, password, confirmPassword, authProvider } = req.body || {};
 
     if (!fullName || !fullName.trim()) {
       return res.status(400).json({ success: false, error: "Please enter your full name." });
@@ -1082,28 +1156,21 @@ app.post(["/api/auth/register-otp-verified", "/auth/register-otp-verified"], asy
     let user = await User.findOne({
       $or: [
         { email: cleanEmail },
-        { phone: cleanPhone },
-        { phone: `+91${phoneDigits.slice(-10)}` },
-        { phone: phoneDigits.slice(-10) },
+        ...buildUserLookupQuery(cleanPhone).$or,
       ],
     });
 
     if (user) {
       user.fullName = cleanName;
-      // Update password if setting one
       const salt = crypto.randomBytes(16).toString("hex");
       user.passwordSalt = salt;
       user.passwordHash = User.hashPassword(password, salt);
       user.lastLoginAt = new Date();
+      if (authProvider === "email_otp") user.emailVerified = true;
+      if (authProvider === "phone_otp") user.phoneVerified = true;
       await user.save();
 
-      const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
-      activeUserTokens.set(token, {
-        userId: user._id.toString(),
-        email: user.email,
-        memberId: user.memberId,
-        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
-      });
+      const token = generateSessionToken(user);
 
       return res.json({
         success: true,
@@ -1122,20 +1189,16 @@ app.post(["/api/auth/register-otp-verified", "/auth/register-otp-verified"], asy
       phone: cleanPhone,
       passwordHash,
       passwordSalt: salt,
+      authProvider: authProvider || "phone_otp",
+      phoneVerified: authProvider === "phone_otp",
+      emailVerified: authProvider === "email_otp",
       travelStyle: travelStyle || "Customized Vacation",
       preferredDestinations: Array.isArray(preferredDestinations) ? preferredDestinations : ["Kashmir", "Dubai", "Goa"],
       lastLoginAt: new Date(),
     });
 
     const savedUser = await newUser.save();
-
-    const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
-    activeUserTokens.set(token, {
-      userId: savedUser._id.toString(),
-      email: savedUser.email,
-      memberId: savedUser.memberId,
-      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
-    });
+    const token = generateSessionToken(savedUser);
 
     console.log(`[OTP Registration Success - MongoDB collection: registered_users] New traveler registered: ${savedUser.fullName} (${savedUser.email}, ${savedUser.memberId})`);
 
@@ -1151,8 +1214,6 @@ app.post(["/api/auth/register-otp-verified", "/auth/register-otp-verified"], asy
   }
 });
 
-const activeUserTokens = new Map(); // token -> { userId, email, memberId, expiresAt }
-
 // Helper to format user response (no passwordHash or salt)
 function formatUserResponse(user) {
   return {
@@ -1162,6 +1223,9 @@ function formatUserResponse(user) {
     phone: user.phone,
     memberId: user.memberId,
     role: user.role || "traveler",
+    authProvider: user.authProvider || "password",
+    phoneVerified: !!user.phoneVerified,
+    emailVerified: !!user.emailVerified,
     preferredDestinations: user.preferredDestinations || [],
     travelStyle: user.travelStyle || "Customized Vacation",
     savedWishlist: user.savedWishlist || [],
@@ -1173,6 +1237,8 @@ function formatUserResponse(user) {
 // 1. User Registration (Just like way4travels.com/register)
 app.post(["/api/auth/register", "/auth/register"], async (req, res) => {
   try {
+    if (!(await ensureDbConnected(res))) return;
+
     const { fullName, email, phone, password, confirmPassword } = req.body || {};
 
     if (!fullName || !fullName.trim()) {
@@ -1197,7 +1263,7 @@ app.post(["/api/auth/register", "/auth/register"], async (req, res) => {
 
     // Check if user already exists
     const existingUser = await User.findOne({
-      $or: [{ email: cleanEmail }, { phone: cleanPhone }],
+      $or: [{ email: cleanEmail }, ...buildUserLookupQuery(cleanPhone).$or],
     });
 
     if (existingUser) {
@@ -1224,19 +1290,14 @@ app.post(["/api/auth/register", "/auth/register"], async (req, res) => {
       phone: cleanPhone,
       passwordHash,
       passwordSalt: salt,
+      authProvider: "password",
       lastLoginAt: new Date(),
     });
 
     const savedUser = await newUser.save();
 
     // Generate secure session token
-    const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
-    activeUserTokens.set(token, {
-      userId: savedUser._id.toString(),
-      email: savedUser.email,
-      memberId: savedUser.memberId,
-      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days
-    });
+    const token = generateSessionToken(savedUser);
 
     console.log(`[User Register Success - MongoDB collection: registered_users] New traveler registered: ${savedUser.fullName} (${savedUser.email}, ${savedUser.memberId})`);
 
@@ -1258,6 +1319,8 @@ app.post(["/api/auth/register", "/auth/register"], async (req, res) => {
 // 2. User Login (Email / Phone / MemberID + Password)
 app.post(["/api/auth/login", "/auth/login"], async (req, res) => {
   try {
+    if (!(await ensureDbConnected(res))) return;
+
     const { identifier, email, phone, password } = req.body || {};
     const inputId = (identifier || email || phone || "").trim();
     const inputPass = (password || "").trim();
@@ -1269,17 +1332,8 @@ app.post(["/api/auth/login", "/auth/login"], async (req, res) => {
       });
     }
 
-    const cleanInput = inputId.toLowerCase();
-
-    // Search user by email, phone, or memberId
-    const user = await User.findOne({
-      $or: [
-        { email: cleanInput },
-        { phone: inputId },
-        { phone: cleanInput },
-        { memberId: inputId.toUpperCase() },
-      ],
-    });
+    // Search user by email, phone variants, or memberId
+    const user = await User.findOne(buildUserLookupQuery(inputId));
 
     if (!user) {
       return res.status(401).json({
@@ -1299,13 +1353,7 @@ app.post(["/api/auth/login", "/auth/login"], async (req, res) => {
     await user.save();
 
     // Generate secure session token
-    const token = `sfm_usr_${crypto.randomBytes(24).toString("hex")}`;
-    activeUserTokens.set(token, {
-      userId: user._id.toString(),
-      email: user.email,
-      memberId: user.memberId,
-      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
-    });
+    const token = generateSessionToken(user);
 
     console.log(`[User Login Success] Traveler logged in: ${user.fullName} (${user.memberId})`);
 
@@ -1327,6 +1375,8 @@ app.post(["/api/auth/login", "/auth/login"], async (req, res) => {
 // 3. Verify Session / Get Current User (/api/auth/me)
 app.get(["/api/auth/me", "/auth/me"], async (req, res) => {
   try {
+    if (!(await ensureDbConnected(res))) return;
+
     const authHeader = req.headers.authorization || "";
     const token = authHeader.replace(/^Bearer\s+/i, "").trim() || req.query.token;
 
@@ -1334,9 +1384,8 @@ app.get(["/api/auth/me", "/auth/me"], async (req, res) => {
       return res.status(401).json({ success: false, authenticated: false, error: "No token provided." });
     }
 
-    const session = activeUserTokens.get(token);
-    if (!session || session.expiresAt < Date.now()) {
-      // In case server restarted, try fallback to query by token prefix or check if token is valid
+    const session = verifySessionToken(token);
+    if (!session) {
       return res.status(401).json({ success: false, authenticated: false, error: "Session expired." });
     }
 

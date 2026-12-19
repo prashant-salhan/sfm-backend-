@@ -50,6 +50,19 @@ const userSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
+    authProvider: {
+      type: String,
+      enum: ["phone_otp", "email_otp", "password"],
+      default: "password",
+    },
+    phoneVerified: {
+      type: Boolean,
+      default: false,
+    },
+    emailVerified: {
+      type: Boolean,
+      default: false,
+    },
     isActive: {
       type: Boolean,
       default: true,
