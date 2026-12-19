@@ -765,6 +765,10 @@ try {
       host: process.env.SMTP_HOST || "smtp.gmail.com",
       port: parseInt(process.env.SMTP_PORT || "465", 10),
       secure: (process.env.SMTP_PORT || "465") === "465",
+      family: 4,
+      connectionTimeout: 5500,
+      greetingTimeout: 5500,
+      socketTimeout: 7500,
       auth: {
         user: process.env.SMTP_USER,
         pass: process.env.SMTP_PASS,
@@ -774,6 +778,10 @@ try {
   } else if (process.env.ADMIN_EMAIL && process.env.ADMIN_EMAIL_PASSWORD) {
     mailTransporter = nodemailer.createTransport({
       service: "gmail",
+      family: 4,
+      connectionTimeout: 5500,
+      greetingTimeout: 5500,
+      socketTimeout: 7500,
       auth: {
         user: process.env.ADMIN_EMAIL,
         pass: process.env.ADMIN_EMAIL_PASSWORD,
@@ -785,19 +793,9 @@ try {
   console.warn("[Mail Transporter Config Warning]:", e.message);
 }
 
-// Helper to send Email OTP
-async function sendEmailOtp(toEmail, otp) {
-  console.log(`[SFM EMAIL OTP] Sending OTP ${otp} to ${toEmail}`);
-  if (!mailTransporter) {
-    console.log("[SFM EMAIL OTP Note] Mail transporter not configured in .env. Returning OTP for local dev/testing.");
-    return { sent: false, mock: true };
-  }
-  try {
-    const info = await mailTransporter.sendMail({
-      from: `"SFM Travels" <${process.env.SMTP_USER || process.env.ADMIN_EMAIL || "no-reply@sfmtravels.com"}>`,
-      to: toEmail,
-      subject: `Your SFM Travels Verification Code: ${otp}`,
-      html: `
+// Helper to build branded Email OTP HTML
+function buildOtpEmailHtml(otp) {
+  return `
         <div style="font-family: Arial, sans-serif; max-width: 500px; margin: auto; padding: 24px; border: 1px solid #fde68a; border-radius: 16px; background: #fffbeb;">
           <div style="text-align: center; margin-bottom: 20px;">
             <h2 style="color: #d97706; margin: 0; font-size: 24px; letter-spacing: -0.5px;">SFM <span style="color: #0f172a;">TRAVELS</span></h2>
@@ -813,12 +811,107 @@ async function sendEmailOtp(toEmail, otp) {
           </div>
           <p style="color: #94a3b8; font-size: 11px; text-align: center; margin-top: 20px;">© ${new Date().getFullYear()} SFM Travels India. All rights reserved.</p>
         </div>
-      `,
+      `;
+}
+
+// Helper to send Email OTP (HTTPS 443 APIs first when set for Render/cloud, then SMTP)
+async function sendEmailOtp(toEmail, otp) {
+  console.log(`[SFM EMAIL OTP] Sending OTP ${otp} to ${toEmail}`);
+  const fromEmail = process.env.SMTP_USER || process.env.ADMIN_EMAIL || "sfmtravelsorg@gmail.com";
+  const subject = `Your SFM Travels Verification Code: ${otp}`;
+  const html = buildOtpEmailHtml(otp);
+
+  // 1. Google Apps Script HTTPS Webhook (Port 443 — bypasses Render Free Tier SMTP block)
+  if (process.env.GMAIL_WEBHOOK_URL) {
+    try {
+      const resp = await fetch(process.env.GMAIL_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to: toEmail, subject, html, otp }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) {
+        console.log(`[SFM EMAIL OTP Sent via Gmail Webhook] Status: ${resp.status}`);
+        return { sent: true, provider: "gmail_webhook" };
+      }
+    } catch (err) {
+      console.warn("[Gmail Webhook Error]:", err.message);
+    }
+  }
+
+  // 2. Brevo HTTPS Email API (Port 443 — free 300/day, sends as your Gmail without SMTP ports)
+  if (process.env.BREVO_API_KEY) {
+    try {
+      const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": process.env.BREVO_API_KEY,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          sender: { name: "SFM Travels", email: process.env.BREVO_SENDER_EMAIL || fromEmail },
+          to: [{ email: toEmail }],
+          subject,
+          htmlContent: html,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        console.log(`[SFM EMAIL OTP Sent via Brevo] Message ID: ${data.messageId || "ok"}`);
+        return { sent: true, provider: "brevo", messageId: data.messageId };
+      }
+      console.warn("[Brevo Email API Error]:", data.message || resp.status);
+    } catch (err) {
+      console.warn("[Brevo Email Network Error]:", err.message);
+    }
+  }
+
+  // 3. Resend HTTPS Email API (Port 443)
+  if (process.env.RESEND_API_KEY) {
+    try {
+      const resp = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          from: process.env.RESEND_FROM_EMAIL || `SFM Travels <${fromEmail}>`,
+          to: [toEmail],
+          subject,
+          html,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        console.log(`[SFM EMAIL OTP Sent via Resend] ID: ${data.id || "ok"}`);
+        return { sent: true, provider: "resend", messageId: data.id };
+      }
+      console.warn("[Resend Email API Error]:", data.message || resp.status);
+    } catch (err) {
+      console.warn("[Resend Email Network Error]:", err.message);
+    }
+  }
+
+  // 4. Direct SMTP (Nodemailer — works on localhost and paid Render instances)
+  if (!mailTransporter) {
+    console.log("[SFM EMAIL OTP Note] No email transport configured in .env.");
+    return { sent: false, mock: true };
+  }
+  try {
+    const info = await mailTransporter.sendMail({
+      from: `"SFM Travels" <${fromEmail}>`,
+      to: toEmail,
+      subject,
+      html,
     });
-    console.log(`[SFM EMAIL OTP Sent] Message ID: ${info.messageId}`);
-    return { sent: true, messageId: info.messageId };
+    console.log(`[SFM EMAIL OTP Sent via SMTP] Message ID: ${info.messageId}`);
+    return { sent: true, provider: "smtp", messageId: info.messageId };
   } catch (err) {
-    console.error("[SFM EMAIL OTP Error]:", err.message);
+    console.error("[SFM EMAIL OTP SMTP Error]:", err.message);
     return { sent: false, error: err.message };
   }
 }
